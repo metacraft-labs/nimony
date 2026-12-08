@@ -1064,9 +1064,17 @@ proc runCompiledMacroPlugin(c: var SemContext; dest: var TokenBuf; it: var Item;
     argsBuf.addParRi()
 
     # Run the macro plugin
+    let macroRes = tryLoadSym(finalFn)
+    var defFile = ""
+    var defLine = 0'i32
+    if macroRes.status == LacksNothing and macroRes.decl.info.isValid:
+      defFile = getFile(macroRes.decl.info)
+      defLine = macroRes.decl.info.line
+
     var expandedInto = createTokenBuf(30)
     let success = runMacroPlugin(pluginPath, c.g.config.nifcachePath,
-                                  expandedInto, cs.callNodeInfo, finalFn, argsBuf)
+                                  expandedInto, cs.callNodeInfo, finalFn, argsBuf,
+                                  c.g.config.pluginManifest, defFile, defLine)
     if success:
       # Shrink dest to before the call and semcheck the expanded output
       dest.shrink cs.beforeCall
@@ -1077,7 +1085,6 @@ proc runCompiledMacroPlugin(c: var SemContext; dest: var TokenBuf; it: var Item;
       # Its tokens carry the macro decl's file, so a private access the plugin
       # synthesised is judged against the macro's module while call-site
       # arguments it echoed back keep the caller's — see `visibilityModule`.
-      let macroRes = tryLoadSym(finalFn)
       if macroRes.status == LacksNothing:
         c.visOwner.add VisOwner(module: pool.symModule(finalFn),
                                 file: macroRes.decl.info.file.uint32)

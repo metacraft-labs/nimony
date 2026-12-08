@@ -897,5 +897,5 @@ proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
     result = ensureMove c.errorMsg
   else:
     let sourceDir = absoluteParentDir(getFile(info))
-    result = runEval(s, dest, c.newModuleSuffix, c.dest, c.usedModules, sourceDir)
+    result = runEval(s, dest, c.newModuleSuffix, c.dest, c.usedModules, sourceDir, info)
 

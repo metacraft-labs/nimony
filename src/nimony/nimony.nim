@@ -124,6 +124,9 @@ Options:
                             optimizations (-O0)
   --sourcemap:on|off        emit Source Map V3 (.c.map) sidecars for C backend
                             (default: off)
+  --pluginDebug[:on|off]    build macro, {.plugin.}, and CTFE executables with
+                            the C backend, -g3 -O0, and --sourcemap:on
+  --pluginManifest:PATH     write JSON manifest of macro/plugin/CTFE invocations
   --inlineframes:on|off     record which template an expansion came from, so a
                             debug build shows template calls as inlined frames
                             (default: off)
@@ -476,6 +479,14 @@ proc compileProgram(c: var CmdOptions) =
     c.hostCommandLineArgs.add " --define:nimNoLibc"
 
   semos.setupPaths(c.config)
+
+  if c.config.pluginManifest.len > 0 and not c.isChild and
+      c.cmd in {FullProject, CheckProject}:
+    let manifestParent = splitFile(c.config.pluginManifest).dir
+    if manifestParent.len > 0:
+      makeDir(manifestParent)
+    if ForceRebuild in c.buildFlags or not semos.fileExists(c.config.pluginManifest):
+      onRaiseQuit writeFile(c.config.pluginManifest, "[]\n")
 
   case c.cmd
   of None:

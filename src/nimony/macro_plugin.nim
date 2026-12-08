@@ -17,7 +17,8 @@ import ".." / lib / [nifreader, nifchecksums]
 from ".." / lib / nifcoreparse import parse
 import ".." / models / [tags]
 import nimony_model, decls, programs
-from semos import shellArgs, nativeHostArgs, writeFileIfChanged
+from semos import shellArgs, nativeHostArgs, writeFileIfChanged,
+  PluginManifestEntry, recordPluginManifest, getFile
 from ".." / lengc / mangler import mangleToC
 
 type
@@ -307,7 +308,8 @@ proc findMacroPluginPath*(nifcachePath, stdcachePath: string;
 
 proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymId;
                          info: NifLineInfo;
-                         hostCommandLineArgs: string): string =
+                         hostCommandLineArgs: string;
+                         pluginDebug = false): string =
   ## Build the plugin module straight from NIF (no Nim text round-trip), write
   ## it as a `.p.nif`, and have Nimony compile it through `s` (the NIF-input
   ## entry point — same one CTFE uses in `semos.runEval`).
@@ -360,7 +362,9 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
   # A macro plugin is a host program, not part of the target. Build it with
   # the native backend wherever the host supports it: that skips the C compiler
   # round-trip and makes it libc-free even when the outer target is not.
-  let backendArgs = nativeHostArgs()
+  # Under `--pluginDebug`, build with the C backend, `-g` (-g3 -O0), and
+  # `--sourcemap:on` so the macro binary carries DWARF debug info and source maps.
+  let backendArgs = if pluginDebug: " -g --sourcemap:on" else: nativeHostArgs()
 
   # Pre-populate the isolated plugin cache with a host-bits stdlib. `nimony s`
   # only reads its imports' `.s.nif` — it does not build them — so in a fresh
@@ -423,19 +427,41 @@ proc compileMacroPlugin*(nifcachePath: string; macroDecl: Cursor; macroSym: SymI
 
 proc runMacroPlugin*(exePath, workCache: string; dest: var TokenBuf;
                      info: NifLineInfo;
-                     macroSym: SymId; args: TokenBuf): bool =
+                     macroSym: SymId; args: TokenBuf;
+                     pluginManifest = "";
+                     defFile = ""; defLine: int32 = 0): bool =
   if not fileExists(exePath):
     echo "Macro plugin not found: ", exePath
     return false
 
   let stem = macroFileStem(macroSym)
-  let inputPath = workCache / stem & ".in.nif"
-  let outputPath = workCache / stem & ".out.nif"
+  let argsText = toString(args)
+  let suffix =
+    if pluginManifest.len > 0:
+      "_" & computeChecksum(argsText & ":" & $info.line & ":" & $info.col)
+    else:
+      ""
+  let inputPath = workCache / stem & suffix & ".in.nif"
+  let outputPath = workCache / stem & suffix & ".out.nif"
   try:
-    writeFile(inputPath, toString(args))
+    writeFile(inputPath, argsText)
   except:
     echo "Macro plugin: failed to write ", inputPath
     return false
+
+  if pluginManifest.len > 0:
+    recordPluginManifest(pluginManifest, PluginManifestEntry(
+      kind: "macro",
+      name: cleanSymbolName(pool.symString(macroSym)),
+      exePath: exePath,
+      inputNif: inputPath,
+      outputNif: outputPath,
+      siteFile: (if info.isValid: getFile(info) else: ""),
+      siteLine: info.line,
+      siteCol: (if info.isValid: info.col + 1 else: 0'i32),
+      defFile: defFile,
+      defLine: defLine
+    ))
 
   let cmd = quoteShell(exePath) & " " & quoteShell(inputPath) & " " & quoteShell(outputPath)
   var output = ""

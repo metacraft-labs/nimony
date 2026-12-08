@@ -780,6 +780,8 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile = 
   makePluginCache cacheDir
   let staging = atomicTempPath(exefile)
   var cmd = pluginCompileCmd(config, cacheDir)
+  if config.pluginDebug:
+    cmd.add " -g --sourcemap:on"
   if depFile.len > 0:
     cmd.add " --depfile:"
     cmd.add quoteShell(depFile)
@@ -1010,6 +1012,103 @@ proc memoIsStale(outputFile: string; deps: seq[string]): bool =
     if not vfsExists(d) or vfsMtime(d) > written:
       result = true
 
+type
+  PluginManifestEntry* = object
+    kind*: string
+    name*: string
+    exePath*: string
+    inputNif*: string
+    outputNif*: string
+    siteFile*: string
+    siteLine*: int32
+    siteCol*: int32
+    defFile*: string
+    defLine*: int32
+
+func addManifestJsonStr(dest: var string; s: string) =
+  const Hex = "0123456789abcdef"
+  dest.add '"'
+  for ch in s:
+    case ch
+    of '"': dest.add "\\\""
+    of '\\': dest.add "\\\\"
+    of '\b': dest.add "\\b"
+    of '\f': dest.add "\\f"
+    of '\n': dest.add "\\n"
+    of '\r': dest.add "\\r"
+    of '\t': dest.add "\\t"
+    of '\0'..'\7', '\11', '\14'..'\31':
+      let b = ord(ch)
+      dest.add "\\u00"
+      dest.add Hex[(b shr 4) and 0xF]
+      dest.add Hex[b and 0xF]
+    else:
+      dest.add ch
+  dest.add '"'
+
+proc resolveManifestPath(p: string): string =
+  if p.len == 0: return ""
+  let rf = realFile(p)
+  if rf.len == 0: return ""
+  if isAbsolute(rf):
+    result = rf
+  else:
+    try: result = os.absolutePath(rf)
+    except: result = rf
+
+proc recordPluginManifest*(manifestPath: string; entry: PluginManifestEntry) =
+  ## Append one plugin/macro/CTFE invocation record to `manifestPath` as a
+  ## valid JSON array entry. Uses a directory lock + atomic write so parallel
+  ## `nimsem` processes never corrupt or lose records.
+  if manifestPath.len == 0: return
+  let parent = splitFile(manifestPath).dir
+  if parent.len > 0:
+    makePluginCache parent
+
+  var rec = "{"
+  rec.add "\"kind\":"; rec.addManifestJsonStr entry.kind
+  rec.add ",\"name\":"; rec.addManifestJsonStr entry.name
+  rec.add ",\"exePath\":"; rec.addManifestJsonStr resolveManifestPath(entry.exePath)
+  rec.add ",\"inputNif\":"; rec.addManifestJsonStr resolveManifestPath(entry.inputNif)
+  rec.add ",\"outputNif\":"; rec.addManifestJsonStr resolveManifestPath(entry.outputNif)
+  rec.add ",\"siteFile\":"; rec.addManifestJsonStr resolveManifestPath(entry.siteFile)
+  rec.add ",\"siteLine\":"; rec.add $entry.siteLine
+  rec.add ",\"siteCol\":"; rec.add $entry.siteCol
+  rec.add ",\"defFile\":"; rec.addManifestJsonStr resolveManifestPath(entry.defFile)
+  rec.add ",\"defLine\":"; rec.add $entry.defLine
+  rec.add "}"
+
+  let lockDir = manifestPath & ".lock"
+  var locked = false
+  for _ in 0 ..< 400:
+    if vfsTryLock(lockDir):
+      locked = true
+      break
+    sleep(5)
+  try:
+    var existing = ""
+    if vfsExists(manifestPath):
+      try: existing = vfsRead(manifestPath).strip()
+      except: existing = ""
+    var updated: string
+    if existing.len == 0 or existing == "[]" or existing == "[ ]":
+      updated = "[\n  " & rec & "\n]\n"
+    elif existing[^1] == ']':
+      var prefix = existing[0 ..< existing.len - 1].strip(leading = false)
+      if prefix.len == 1 and prefix[0] == '[':
+        updated = "[\n  " & rec & "\n]\n"
+      else:
+        updated = prefix & ",\n  " & rec & "\n]\n"
+    else:
+      updated = "[\n  " & rec & "\n]\n"
+    try:
+      vfsWrite(manifestPath, updated)
+    except:
+      discard
+  finally:
+    if locked:
+      vfsUnlock(lockDir)
+
 proc execPlugin(pluginExe, inputFile, outputFile, inputFileB: string) =
   var cmd = quoteShell(pluginExe) & " " & quoteShell(inputFile) & " " & quoteShell(outputFile)
   if inputFileB.len > 0:
@@ -1055,6 +1154,19 @@ proc runPlugin*(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
     quit "FAILURE: cannot write plugin input file " & inputFile
 
   let typesFile = if pluginAdditionalInput.len > 0: inputFileB else: ""
+  if c.g.config.pluginManifest.len > 0:
+    recordPluginManifest(c.g.config.pluginManifest, PluginManifestEntry(
+      kind: "plugin",
+      name: pluginName,
+      exePath: pluginExe,
+      inputNif: inputFile,
+      outputNif: outputFile,
+      siteFile: getFile(info),
+      siteLine: info.line,
+      siteCol: info.col + 1,
+      defFile: nf,
+      defLine: 1
+    ))
   if needsRecompile(pluginExe, outputFile):
     execPlugin pluginExe, inputFile, outputFile, typesFile
   var output = loadPluginOutput(outputFile, info)
@@ -1123,7 +1235,8 @@ func evalCacheDir*(c: SemContext): string =
   c.g.config.nifcachePath / c.thisModuleSuffix & ".eval"
 
 proc runEval*(c: var SemContext; dest: var TokenBuf; srcName: string; src: TokenBuf;
-               usedModules: HashSet[string]; sourceDir = ""): string =
+               usedModules: HashSet[string]; sourceDir = "";
+               info: NifLineInfo = NoLineInfo): string =
   ## Returns an error message if the evaluation failed, "" on success.
   if c.thisModuleSuffix in c.g.config.evaluating:
     # This build is the program's build of an evaluation in this very module:
@@ -1169,23 +1282,43 @@ proc runEval*(c: var SemContext; dest: var TokenBuf; srcName: string; src: Token
     # A native target's evaluator is a host program too: build it with the
     # native backend so it is libc-free like the target. Keep the target
     # command line, though: constant evaluation follows the target's word size
-    # and OS/CPU semantics.
+    # and OS/CPU semantics. Under `--pluginDebug`, force the C backend with
+    # `-g --sourcemap:on` so the CTFE executable carries DWARF + source maps.
     var evalArgs = c.commandLineArgs
     # the modules waiting for this build, ours included (`c.commandLineArgs`
     # forwards the ones further out)
     evalArgs.add " --evaluating:" & c.thisModuleSuffix
-    let nativeEval = c.g.config.isDefined("nimNativeBackend")
+    let nativeEval = (not c.g.config.pluginDebug) and c.g.config.isDefined("nimNativeBackend")
     if nativeEval:
       evalArgs.add " --native"
+    elif c.g.config.pluginDebug:
+      evalArgs.add " -g --sourcemap:on"
     let exeName = c.g.config.executableName(splitFile(progfile).name, nativeEval)
     let (output, exitCode) = runProgram(progfile, evalCache,
                                         (if isStd: evalCache else: ""), usedModules,
                                         evalArgs, nativeEval, exeName, sourceDir)
+    let outfile = evalCache / srcName.addFileExt(".out.nif")
+    if c.g.config.pluginManifest.len > 0:
+      let modname = extractModuleSuffix(progfile)
+      let backendDir = if nativeEval: BackendDirNative else: BackendDirC
+      let exePath = evalCache / backendDir / modname / exeName
+      let siteFile = if info.isValid: getFile(info) else: ""
+      recordPluginManifest(c.g.config.pluginManifest, PluginManifestEntry(
+        kind: "ctfe",
+        name: srcName,
+        exePath: exePath,
+        inputNif: progfile,
+        outputNif: outfile,
+        siteFile: siteFile,
+        siteLine: info.line,
+        siteCol: (if info.isValid: info.col + 1 else: 0'i32),
+        defFile: siteFile,
+        defLine: info.line
+      ))
     if exitCode != 0:
       # `execCmdEx` ends every line it read with a newline, the last one too
       result = output.strip(leading = false)
     else:
-      let outfile = evalCache / srcName.addFileExt(".out.nif")
       var r = rd.open(outfile)
       parse(r, dest)
       rd.close(r)

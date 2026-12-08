@@ -259,5 +259,20 @@ proc parseCommonOption*(key, val: string; config: var NifConfig;
     of "", "on": config.sourceMap = true
     of "off": config.sourceMap = false
     else: quit "invalid value for --sourcemap; expected on or off"
+  of "plugindebug":
+    forwardArg = true
+    forwardArgHost = false
+    case normalize(val)
+    of "", "on": config.pluginDebug = true
+    of "off": config.pluginDebug = false
+    else: quit "invalid value for --pluginDebug; expected on or off"
+  of "pluginmanifest":
+    forwardArg = true
+    forwardArgHost = false
+    if val.len == 0:
+      quit "invalid value for --pluginManifest; expected a file path"
+    config.pluginManifest =
+      if isAbsolute(val): val
+      else: (try: absolutePath(val) except: val)
   else:
     result = false

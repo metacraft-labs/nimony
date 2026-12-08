@@ -173,6 +173,8 @@ type
     optLevel*: OptLevel
     debugInfo*: bool  # -g / --debugInfo: emit debug info (-g3) and default to -O0
     sourceMap*: bool  # --sourcemap:on: emit Source Map V3 (.c.map) alongside generated C
+    pluginDebug*: bool # --pluginDebug: build macro/plugin/CTFE binaries with C backend + -g + --sourcemap:on
+    pluginManifest*: string # --pluginManifest:PATH: record macro/plugin/CTFE invocations as JSON
     noValidate*: bool # skip running the validator on plugin sources
     verbose*: bool    # --verbose: dump Final IR on contract/init failures
     keepSemTree*: bool # --keepsemtree: also write `<mod>.sem.nif`, the tree
