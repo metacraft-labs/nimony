@@ -202,6 +202,39 @@ type
 
   Classes* = Table[SymId, ClassEntry]
 
+  MacroPos* = object
+    file*: string
+    line*: int
+    col*: int
+
+  MacroExpansionRecord* = object
+    id*: int
+    parentId*: int
+    path*: string
+    firstLine*: int
+    lastLine*: int
+    site*: MacroPos
+    definition*: MacroPos
+    name*: string
+    fromMacro*: bool
+
+  MacroExpansionLocInfo* = object
+    siteFile*: string
+    siteLine*: int
+    siteCol*: int
+    expansionId*: int
+    entryExpandedLine*: int
+    entryExpandedCol*: int
+
+  MacroSourcemapState* = ref object
+    expandedFilename*: string
+    expandedFileId*: nifpools.FileId
+    expansions*: seq[MacroExpansionRecord]
+    locations*: OrderedTable[int, MacroExpansionLocInfo]
+    expressionLocations*: OrderedTable[(int, int), MacroExpansionLocInfo]
+    topLevelLines*: OrderedTable[int, (string, int)]
+    definitionLines*: Table[string, HashSet[int]]
+
   SemContext* = object
     #dest*: TokenBuf
     routine*: SemRoutine
@@ -253,6 +286,8 @@ type
       ## reaching one of them again through aliases is an illegal recursion.
     instantiatedProcs*: Table[(SymId, string), SymId]
     thisModuleSuffix*: string
+    thisModulePath*: string
+    macroSourcemap*: MacroSourcemapState
     visOwner*: seq[VisOwner]
       ## Stack of expansions currently being semchecked. Private field
       ## visibility must be judged against the module the accessing code was

@@ -219,16 +219,18 @@ const HostNativeBackend =
   else:
     false
 
-func nativeHostArgs*(): string =
+proc nativeHostArgs*(): string =
   ## The extra `nimony` flags for a macro-plugin host compile. Plugins are
   ## host programs and do not need libc even when the outer target uses the C
   ## backend, so build them with the native backend where it is available.
   ## Arkham has no Android target; Termux is a Linux userland, and its static
-  ## syscall binary is what the host runs.
+  ## syscall binary is what the host runs. Falls back to the C backend when
+  ## `arkham` is not installed.
   when HostNativeBackend:
-    result = " --native"
-    when defined(android):
-      result.add " --os:linux"
+    if fileExists(findTool("arkham")) or findExe("arkham").len > 0:
+      result = " --native"
+      when defined(android):
+        result.add " --os:linux"
 
 func renderCmd(exe: string; args: openArray[string]): string =
   ## Diagnostics only. `execArgs` never hands this string to a shell.

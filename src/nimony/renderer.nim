@@ -61,9 +61,27 @@ type
   RenderFlag* = enum
     renderNone, renderNoBody, renderNoComments, renderDocComments,
     renderNoPragmas, renderIds, renderNoProcDefs, renderSyms, renderRunnableExamples,
-    renderIr, renderNonExportedFields, renderExpandUsing, renderNoPostfix
+    renderIr, renderNonExportedFields, renderExpandUsing, renderNoPostfix,
+    renderMacroSourcemap
 
   RenderFlags* = set[RenderFlag]
+  RenderedNodePos* = object
+    line*: int32   ## 1-based line in expanded.nim (0 = unset)
+    col*: int32    ## 0-based col in expanded.nim
+    origInfo*: NifLineInfo
+
+  MacroRenderLoc* = object
+    line*: int
+    col*: int
+    origInfo*: NifLineInfo
+
+  MacroRenderResult* = object
+    source*: string
+    firstLine*: int
+    lastLine*: int
+    nodePos*: seq[RenderedNodePos]
+    locations*: seq[MacroRenderLoc]
+
   RenderTok* = object
     kind*: TokType
     length*: int32
@@ -78,6 +96,7 @@ type
   SrcGen* = object
     indent*: int
     lineLen*: int
+    line*: int
     col: int
     pos*: int              # current position for iteration over the buffer
     idx*: int              # current token index for iteration over the buffer
@@ -96,6 +115,10 @@ type
     # fid*: FileIndex
     # config*: ConfigRef
     mangler: seq[SymId]
+    trackPos: bool
+    baseUid: int
+    nodePos: seq[RenderedNodePos]
+    recordedLocs: seq[MacroRenderLoc]
 
   SubFlag = enum
     rfLongMode, rfInConstExpr
@@ -117,9 +140,9 @@ const
 func initContext(): Context =
   result = (spacing: 0, flags: {})
 
-func initSrcGen(renderFlags: RenderFlags): SrcGen =
+func initSrcGen(renderFlags: RenderFlags; startLine = 1): SrcGen =
   result = SrcGen(tokens: @[], indent: 0,
-                   lineLen: 0, pos: 0, idx: 0, buf: "",
+                   lineLen: 0, line: startLine, pos: 0, idx: 0, buf: "",
                    flags: renderFlags, pendingNL: -1,
                    pendingWhitespace: -1, inside: {},
                    )
@@ -152,8 +175,16 @@ func addTok(g: var SrcGen, kind: TokType, s: string; sym: SymId = SymId(0);
             isDef = false) =
   g.tokens.add RenderTok(kind: kind, length: int32(s.len), sym: sym, isDef: isDef)
   g.buf.add(s)
+  var lastNL = -1
+  for i in 0 ..< s.len:
+    if s[i] == '\n':
+      inc g.line
+      lastNL = i
   if kind != tkSpaces:
-    inc g.col, s.len
+    if lastNL >= 0:
+      g.col = s.len - lastNL - 1
+    else:
+      inc g.col, s.len
 
 func addPendingNL(g: var SrcGen) =
   if g.pendingNL >= 0:
@@ -610,7 +641,10 @@ proc gproc(g: var SrcGen, n: var Cursor) =
 
       c = initContext()
       var body = decl.body
-      gstmts(g, body, c, doIndent = true)
+      if body.stmtKind == StmtsS:
+        gstmts(g, body, c, doIndent = true)
+      else:
+        gsub(g, body, c)
       putNL(g)
     else:
       discard
@@ -1339,6 +1373,26 @@ proc isUseSpace(n: Cursor): bool =
 
 proc gsub(g: var SrcGen, n: var Cursor, c: Context, fromStmtList = false, isTopLevel = false) =
   if not n.hasMore: return
+  let trackPos = g.trackPos
+  var tokIdx = -1
+  var origInfo = NoLineInfo
+  var startLine = 0
+  var startCol = 0
+  var isStmts = false
+  var isDot = false
+  var bufLenBefore = 0
+  if trackPos:
+    tokIdx = (toUniqueId(n) - g.baseUid) div sizeof(NifToken)
+    origInfo = n.info
+    if g.pendingNL >= 0:
+      startLine = g.line + 1
+      startCol = g.pendingNL
+    else:
+      startLine = g.line
+      startCol = g.col
+    isStmts = n.kind == TagLit and n.stmtKind == StmtsS
+    isDot = n.kind == DotToken
+    bufLenBefore = g.buf.len
   case n.kind
   of TagLit:
     case n.exprKind
@@ -2049,9 +2103,18 @@ proc gsub(g: var SrcGen, n: var Cursor, c: Context, fromStmtList = false, isTopL
         gsub(g, n)
         put(g, tkParRi, ")")
 
-    of IsmainmoduleX, InstantiationinfoX,
-        DoX, InternalTypeNameX, InternalFieldPairsX, FailedX:
-      raiseAssert "todo"
+    of IsmainmoduleX:
+      put(g, tkSymbol, "isMainModule")
+      skip n
+    of InstantiationinfoX:
+      put(g, tkSymbol, "instantiationInfo()")
+      skip n
+    of DoX, InternalTypeNameX, InternalFieldPairsX, FailedX:
+      if renderMacroSourcemap in g.flags:
+        put(g, tkSymbol, globalTags.tags[n.cursorTagId])
+        skip n
+      else:
+        raiseAssert "todo"
 
   of IntLit:
     put(g, tkIntLit, $n.intVal)
@@ -2088,6 +2151,20 @@ proc gsub(g: var SrcGen, n: var Cursor, c: Context, fromStmtList = false, isTopL
     # a scope end / illformed token; the `if not n.hasMore: return` at the top
     # already caught the (virtual or real) close in both builds.
     inc n
+
+  if trackPos:
+    if tokIdx >= 0 and tokIdx < g.nodePos.len and g.nodePos[tokIdx].line == 0:
+      g.nodePos[tokIdx] = RenderedNodePos(
+        line: int32(startLine),
+        col: int32(startCol),
+        origInfo: origInfo
+      )
+    if not isStmts and not isDot and g.buf.len > bufLenBefore:
+      g.recordedLocs.add MacroRenderLoc(
+        line: startLine,
+        col: startCol,
+        origInfo: origInfo
+      )
 
 proc gsub(g: var SrcGen; n: var Cursor, fromStmtList = false, isTopLevel = false) =
   var c: Context = initContext()
@@ -2181,3 +2258,49 @@ proc typeToSrcGen*(n: Cursor; renderFlags: RenderFlags = {}): SrcGen =
   gtype(result, n, c)
   if result.buf.len == 0:
     result.buf = toString(n, false)
+
+proc renderMacroSourcemap*(buf: var TokenBuf; headerComment: string;
+                           startLine: int): MacroRenderResult =
+  ## Render an expanded NIF buffer to Nim source while recording 1-based line
+  ## and 0-based column positions in `expanded.nim` for every rendered node.
+  ## `headerComment` (single line without trailing newline) occupies `startLine`;
+  ## the expanded code begins on `startLine + 1`.
+  var g = initSrcGen({renderMacroSourcemap}, startLine = startLine)
+  g.trackPos = true
+  g.nodePos = newSeq[RenderedNodePos](buf.len)
+  var n = beginRead(buf)
+  g.baseUid = toUniqueId(n)
+  if headerComment.len > 0:
+    g.buf.add headerComment
+    optNL(g)
+  try:
+    gsub(g, n, isTopLevel = true)
+  except:
+    # Fallback to NIF text if an exotic AST node trips the Nim renderer.
+    let fallbackLine = if headerComment.len > 0: startLine + 1 else: startLine
+    g.buf.setLen 0
+    if headerComment.len > 0:
+      g.buf.add headerComment
+      g.buf.add '\n'
+    g.buf.add toString(buf, false)
+    g.recordedLocs.setLen 0
+    g.recordedLocs.add MacroRenderLoc(line: fallbackLine, col: 0, origInfo: NoLineInfo)
+  finally:
+    endRead(n)
+
+  # Trim trailing blank lines so `lastLine` matches the last line of real code.
+  while g.buf.len > 0 and g.buf[^1] in {'\n', '\r'}:
+    g.buf.setLen g.buf.len - 1
+  if g.buf.len == 0:
+    g.buf = headerComment
+
+  var newlines = 0
+  for ch in g.buf:
+    if ch == '\n': inc newlines
+  result = MacroRenderResult(
+    source: move g.buf,
+    firstLine: startLine,
+    lastLine: startLine + newlines,
+    nodePos: move g.nodePos,
+    locations: move g.recordedLocs
+  )

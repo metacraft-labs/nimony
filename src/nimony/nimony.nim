@@ -488,6 +488,13 @@ proc compileProgram(c: var CmdOptions) =
     if ForceRebuild in c.buildFlags or not semos.fileExists(c.config.pluginManifest):
       onRaiseQuit writeFile(c.config.pluginManifest, "[]\n")
 
+  if c.config.sourceMap and not c.isChild and
+      c.cmd in {FullProject, CheckProject, SingleModule}:
+    makeDir(c.config.nifcachePath)
+    let expandedPath = c.config.nifcachePath / "expanded.nim"
+    if ForceRebuild in c.buildFlags or not semos.fileExists(expandedPath):
+      onRaiseQuit writeFile(expandedPath, "")
+
   case c.cmd
   of None:
     quit "command missing"

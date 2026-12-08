@@ -2337,6 +2337,7 @@ proc addFrontendKey(b: var Builder; config: NifConfig) =
     b.withTree "checks":
       b.addStrLit config.checkFlags
     if config.inlineFrames: b.addKeyw "inlineframes"
+    if config.sourceMap: b.addKeyw "sourceMap"
     if config.pluginDebug: b.addKeyw "pluginDebug"
 
 proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =

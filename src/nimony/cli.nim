@@ -254,7 +254,8 @@ proc parseCommonOption*(key, val: string; config: var NifConfig;
       config.debugInfo = false
     else: quit "invalid value for --debugInfo; expected on or off"
   of "sourcemap":
-    forwardArg = false
+    forwardArg = true
+    forwardArgHost = false
     case normalize(val)
     of "", "on": config.sourceMap = true
     of "off": config.sourceMap = false

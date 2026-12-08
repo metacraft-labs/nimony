@@ -245,6 +245,15 @@ proc semTemplateCall(c: var SemContext; dest: var TokenBuf; it: var Item; fnId: 
       return
     expectUnique dest
     shrink dest, beforeCall
+    var reseededExpansion = false
+    if c.g.config.sourceMap:
+      let templName = pool.symBasename(fnId)
+      let defLast = computeDefLastLine(res.decl)
+      reseededExpansion = recordMacroExpansion(
+        c, expandedInto, templName, callInfo, res.decl.info,
+        fromMacro = (outcome == PluginExpanded),
+        defLastLine = defLast
+      )
     expandedInto.addDotToken() # sentinel so the final `inc` stays in bounds
     var a = Item(n: cursorAt(expandedInto, 0), typ: c.types.autoType)
     let aInfo = a.n.info
@@ -273,6 +282,9 @@ proc semTemplateCall(c: var SemContext; dest: var TokenBuf; it: var Item; fnId: 
     # and stay judged against the caller's module — see `visibilityModule`.
     c.visOwner.add VisOwner(module: pool.symModule(fnId),
                             file: res.decl.info.file.uint32)
+    if reseededExpansion and c.macroSourcemap != nil:
+      c.visOwner.add VisOwner(module: pool.symModule(fnId),
+                              file: c.macroSourcemap.expandedFileId.uint32)
     c.templCallInfos.add callInfo
     if outcome == PluginExpanded and c.phase == SemcheckBodies and
         c.currentScope.kind == ToplevelScope and
@@ -297,6 +309,8 @@ proc semTemplateCall(c: var SemContext; dest: var TokenBuf; it: var Item; fnId: 
       typecheck(c, dest, aInfo, a.typ, returnType)
     else:
       commonType c, dest, a, beforeCall, returnType
+    if reseededExpansion and c.macroSourcemap != nil:
+      discard c.visOwner.pop()
     discard c.visOwner.pop()
     dec c.routine.inInst
     # Record where this expansion came from (#1987). The provenance rides in the
@@ -1078,6 +1092,19 @@ proc runCompiledMacroPlugin(c: var SemContext; dest: var TokenBuf; it: var Item;
     if success:
       # Shrink dest to before the call and semcheck the expanded output
       dest.shrink cs.beforeCall
+      var reseededExpansion = false
+      if c.g.config.sourceMap:
+        let macroName = pool.symBasename(finalFn)
+        let defInfo =
+          if macroRes.status == LacksNothing: macroRes.decl.info
+          else: NoLineInfo
+        let defLast =
+          if macroRes.status == LacksNothing: computeDefLastLine(macroRes.decl)
+          else: 0
+        reseededExpansion = recordMacroExpansion(
+          c, expandedInto, macroName, cs.callNodeInfo, defInfo,
+          fromMacro = true, defLastLine = defLast
+        )
       expandedInto.addDotToken() # sentinel so the final `inc` stays in bounds
       var a = Item(n: cursorAt(expandedInto, 0), typ: c.types.autoType)
       inc c.routine.inInst
@@ -1091,9 +1118,14 @@ proc runCompiledMacroPlugin(c: var SemContext; dest: var TokenBuf; it: var Item;
       else:
         c.visOwner.add VisOwner(module: pool.symModule(finalFn),
                                 file: cs.callNodeInfo.file.uint32)
+      if reseededExpansion and c.macroSourcemap != nil:
+        c.visOwner.add VisOwner(module: pool.symModule(finalFn),
+                                file: c.macroSourcemap.expandedFileId.uint32)
       c.templCallInfos.add cs.callNodeInfo
       semExpr c, dest, a
       discard c.templCallInfos.pop()
+      if reseededExpansion and c.macroSourcemap != nil:
+        discard c.visOwner.pop()
       discard c.visOwner.pop()
       dec c.routine.inInst
       it.kind = a.kind

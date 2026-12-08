@@ -21,7 +21,7 @@ import nimony_model, staticmatches, symtabs, builtintypes, decls, asthelpers,
   intervals, xints, typeprops, conceptcache,
   semdata, sembasics, semchecks, semconst, semmagics, semimport, templates, sempragmas, semos, expreval, semborrow, derefs, sizeof, renderer,
   semuntyped, vtables_frontend, module_plugins, deferstmts, pragmacanon, exprexec, langmodes,
-  features, identstyle, macro_plugin, typeallowed
+  features, identstyle, macro_plugin, typeallowed, macrosourcemap
 
 import ".." / gear2 / modnames
 import ".." / models / [tags, nifindex_tags]
@@ -1241,7 +1241,9 @@ proc findObjFieldConsiderVis(c: var SemContext; decl: TypeDecl; name: StrId;
             if tokenModule.len > 0: tokenModule
             else: visibilityModule(c, info)
           let ownerModule = pool.symModule(owner)
-          visible = ownerModule == "" or ownerModule == visMod
+          visible = ownerModule == "" or ownerModule == visMod or
+            (c.macroSourcemap != nil and info.file == c.macroSourcemap.expandedFileId and
+             ownerModule == c.thisModuleSuffix)
       if not visible:
         # treat as undeclared
         result = ObjField(level: -1)
@@ -4047,6 +4049,9 @@ proc tryForLoopPlugin(c: var SemContext; dest: var TokenBuf; it: var Item;
   # Run plugin, then re-sem the output into dest
   var pluginOutput = createTokenBuf(30)
   runPlugin(c, pluginOutput, pp.info, pool.strings[pp.strId], b)
+  if c.g.config.sourceMap:
+    discard recordMacroExpansion(c, pluginOutput, pool.symBasename(routine.name.symId),
+                                 info, routine.name.info, fromMacro = true)
   var expandedItem = Item(n: cursorAt(pluginOutput, 0), typ: c.types.autoType)
   semExpr c, dest, expandedItem
   producesNoReturn c, dest, info, it.typ

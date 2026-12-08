@@ -26,7 +26,8 @@ import ".." / models / nifindex_tags
 import nimony_model, symtabs, builtintypes, decls, programs, sigmatch, conceptcache,
   reporters, nifconfig, xints, semdata, sembasics,
   semos, langmodes, derefs, vtables_frontend,
-  contracts_fir, exprexec, semimport, module_plugins, sem, templates
+  contracts_fir, exprexec, semimport, module_plugins, sem, templates,
+  macrosourcemap
 import ".." / finalir / finalir
 when not defined(nimony):
   import ".." / validator / phase_validator
@@ -224,6 +225,8 @@ proc writeOutput(c: var SemContext; dest: var TokenBuf; outfile: string) =
       exportBuf: buildIndexExports(c),
       importedChecksums: importedChecksums(c)))
   writeNewDepsFile c, outfile
+  if c.g.config.sourceMap:
+    writeMacroSourcemap(c, getFile(root))
 
 func dbgCheckSeals*(dest: TokenBuf; label: string) =
   ## `-d:sealCheck` debugging aid: report inconsistent seals per phase.
@@ -410,6 +413,7 @@ proc requestMethods(c: var SemContext; dest: var TokenBuf; s: SymId; decl: Curso
     c.classes[s] = ClassEntry(methods: instanceMethods)
 
 proc addSelfModuleSym(c: var SemContext; path: string) =
+  c.thisModulePath = path
   let name = moduleNameFromPath(path)
   let nameId = pool.strings.getOrIncl(name)
   c.selfModuleSym = identToSym(c, nameId, ModuleY)

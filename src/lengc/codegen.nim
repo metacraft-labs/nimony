@@ -17,7 +17,7 @@ when defined(nimony):
 
 import std / [assertions, syncio, tables, sets, intsets, formatfloat, packedsets]
 from std / syncio import readFile, writeFile
-from std / os import changeFileExt, splitFile, extractFilename, fileExists, absolutePath
+from std / os import changeFileExt, splitFile, extractFilename, fileExists, absolutePath, normalizedPath
 import ".." / lib / vfs
 from std / sequtils import insert
 
@@ -1004,7 +1004,7 @@ proc resolveFileTable(m: MainModule): seq[string] =
     let rf = realFile(m.pool.filenames[FileId(i)])
     if rf.len > 0:
       try:
-        result[i] = absolutePath(rf)
+        result[i] = normalizedPath(absolutePath(rf))
       except:
         result[i] = rf
 

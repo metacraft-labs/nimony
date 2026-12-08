@@ -46,6 +46,7 @@ Options:
   --base:PATH               set the base directory for the configuration system
   --nimcache:PATH           set the path used for generated files
   --flags:FLAGS             undocumented flags
+  --sourcemap:on|off        emit expanded.nim and Schema-2 macro_sourcemap_<mod>.json
   --pluginDebug[:on|off]    build macro, {.plugin.}, and CTFE executables with
                             the C backend, -g3 -O0, and --sourcemap:on
   --pluginManifest:PATH     write JSON manifest of macro/plugin/CTFE invocations
