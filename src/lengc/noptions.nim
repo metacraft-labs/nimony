@@ -8,6 +8,7 @@ type
 
   Option* = enum
     optLineDir
+    optSourceMap
 
   OptimizeLevel* = enum
     None, Speed, Size

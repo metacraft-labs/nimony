@@ -254,7 +254,7 @@ proc isImportedArray(c: var GeneratedCode; n: Cursor): bool =
   else:
     result = false
 
-proc genLvalue(c: var GeneratedCode; n: var Cursor) =
+proc genLvalueImpl(c: var GeneratedCode; n: var Cursor) =
   case n.exprKind
   of NoExpr:
     if n.kind == Symbol:
@@ -326,6 +326,11 @@ proc genLvalue(c: var GeneratedCode; n: var Cursor) =
     skip n
   else:
     error c.m, "expected expression but got: ", n
+
+proc genLvalue(c: var GeneratedCode; n: var Cursor) =
+  let exprInfo = info(n)
+  withLineInfo(c, exprInfo):
+    genLvalueImpl(c, n)
 
 proc objConstrType(c: var GeneratedCode; n: var Cursor) =
   # C99 is strange, it requires (T){} for struct construction but not for
@@ -434,7 +439,7 @@ proc genAconstr(c: var GeneratedCode; n: var Cursor; raw: bool) =
       c.add CurlyRi
     c.add CurlyRi
 
-proc genx(c: var GeneratedCode; n: var Cursor) =
+proc genxImpl(c: var GeneratedCode; n: var Cursor) =
   if n.exprKind notin AddrKinds and n.kind != StrLit:
     c.flags.excl gfInCallImportC
   case n.exprKind
@@ -631,3 +636,8 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
       suffixConv c, value, suffix
   of ErrvC, AtC, DerefC, DotC, PatC, OvfC, BaseobjC:
     genLvalue c, n
+
+proc genx(c: var GeneratedCode; n: var Cursor) =
+  let exprInfo = info(n)
+  withLineInfo(c, exprInfo):
+    genxImpl(c, n)

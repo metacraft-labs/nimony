@@ -235,7 +235,7 @@ proc genTryCpp(c: var GeneratedCode; n: var Cursor) =
     else:
       inc n
     if sections == 0:
-      c.code.shrink beforeAsgn
+      c.truncateCode beforeAsgn
       c.add CurlyRi
 
     # Rethrow original exception if needed
@@ -518,113 +518,115 @@ proc genKeepOverflow(c: var GeneratedCode; n: var Cursor) =
     while n.hasMore: skip n
 
 proc genStmt(c: var GeneratedCode; n: var Cursor) =
-  case n.stmtKind
-  of NoStmt:
-    if n.kind == DotToken:
-      inc n
-    else:
-      error c.m, "expected statement but got: ", n
-  of StmtsS, AlwaysS:
-    n.loopInto:
-      genStmt(c, n)
-  of ScopeS:
-    let oldInToplevel = c.inToplevel
-    c.inToplevel = false
-    genScope c, n
-    c.inToplevel = oldInToplevel
-  of CallS:
-    genCall c, n
-    c.add Semicolon
-  of InstrS:
-    genInstr c, n
-    c.add Semicolon
-  of VarS:
-    genVar c, n, IsLocal
-  of GvarS:
-    genVar c, n, IsGlobal
-  of TvarS:
-    genVar c, n, IsThreadlocal
-  of MflagS:
-    genMflagDecl c, n
-  of VflagS:
-    genVflagDecl c, n
-  of ConstS:
-    genVar c, n, IsConst, useStatic = true
-  of EmitS:
-    genEmitStmt c, n
-  of AsgnS:
-    genCLineDir(c, info(n))
-    n.into:
-      genLvalue c, n
-      c.add AsgnOpr
-      genx c, n
-      c.add Semicolon
-      while n.hasMore: skip n
-  of IfS: genIf c, n
-  of IteS: genIte c, n
-  of WhileS: genWhile c, n
-  of LoopS: genLoop c, n
-  of ContinueS:
-    # The loop's trailing back-edge (`genLoop` emits `while (NIM_TRUE)`):
-    # `(continue .)` is the fall-through, `(continue X)` leaves unless `X`.
-    n.into:
+  let stmtInfo = info(n)
+  withLineInfo(c, stmtInfo):
+    case n.stmtKind
+    of NoStmt:
       if n.kind == DotToken:
         inc n
       else:
-        c.add IfKeyword
-        c.add ParLe
-        c.add "!"
-        c.genCond n
-        c.add ParRi
-        c.add Space
+        error c.m, "expected statement but got: ", n
+    of StmtsS, AlwaysS:
+      n.loopInto:
+        genStmt(c, n)
+    of ScopeS:
+      let oldInToplevel = c.inToplevel
+      c.inToplevel = false
+      genScope c, n
+      c.inToplevel = oldInToplevel
+    of CallS:
+      genCall c, n
+      c.add Semicolon
+    of InstrS:
+      genInstr c, n
+      c.add Semicolon
+    of VarS:
+      genVar c, n, IsLocal
+    of GvarS:
+      genVar c, n, IsGlobal
+    of TvarS:
+      genVar c, n, IsThreadlocal
+    of MflagS:
+      genMflagDecl c, n
+    of VflagS:
+      genVflagDecl c, n
+    of ConstS:
+      genVar c, n, IsConst, useStatic = true
+    of EmitS:
+      genEmitStmt c, n
+    of AsgnS:
+      genCLineDir(c, stmtInfo)
+      n.into:
+        genLvalue c, n
+        c.add AsgnOpr
+        genx c, n
+        c.add Semicolon
+        while n.hasMore: skip n
+    of IfS: genIf c, n
+    of IteS: genIte c, n
+    of WhileS: genWhile c, n
+    of LoopS: genLoop c, n
+    of ContinueS:
+      # The loop's trailing back-edge (`genLoop` emits `while (NIM_TRUE)`):
+      # `(continue .)` is the fall-through, `(continue X)` leaves unless `X`.
+      n.into:
+        if n.kind == DotToken:
+          inc n
+        else:
+          c.add IfKeyword
+          c.add ParLe
+          c.add "!"
+          c.genCond n
+          c.add ParRi
+          c.add Space
+          c.add BreakKeyword
+          c.add Semicolon
+        while n.hasMore: skip n
+    of BreakS:
+      n.into:
         c.add BreakKeyword
         c.add Semicolon
-      while n.hasMore: skip n
-  of BreakS:
-    n.into:
-      c.add BreakKeyword
-      c.add Semicolon
-      while n.hasMore: skip n
-  of JtrueS: genJtrue c, n
-  of CaseS: genSwitch c, n
-  of LabS: genLabel c, n
-  of JmpS: genGoto c, n
-  of RetS:
-    c.add ReturnKeyword
-    n.into:
-      if n.kind != DotToken:
-        c.add Space
+        while n.hasMore: skip n
+    of JtrueS: genJtrue c, n
+    of CaseS: genSwitch c, n
+    of LabS: genLabel c, n
+    of JmpS: genGoto c, n
+    of RetS:
+      c.add ReturnKeyword
+      n.into:
+        if n.kind != DotToken:
+          c.add Space
+          c.genx n
+        else:
+          inc n
+        c.add Semicolon
+        while n.hasMore: skip n
+    of DiscardS:
+      n.into:
+        c.add DiscardToken
         c.genx n
-      else:
-        inc n
+        c.add Semicolon
+        while n.hasMore: skip n
+    of TryS:
+      genTryCpp c, n
+    of RaiseS:
+      c.add ThrowKeyword
+      n.into:
+        if n.kind != DotToken:
+          c.add Space
+          c.genx n
+        else:
+          inc n
+        c.add Semicolon
+        while n.hasMore: skip n
+    of OnerrS:
+      var onErrAction = n
+      inc onErrAction
+      genCallCanRaise c, n
       c.add Semicolon
-      while n.hasMore: skip n
-  of DiscardS:
-    n.into:
-      c.add DiscardToken
-      c.genx n
-      c.add Semicolon
-      while n.hasMore: skip n
-  of TryS:
-    genTryCpp c, n
-  of RaiseS:
-    c.add ThrowKeyword
-    n.into:
-      if n.kind != DotToken:
-        c.add Space
-        c.genx n
-      else:
-        inc n
-      c.add Semicolon
-      while n.hasMore: skip n
-  of OnerrS:
-    var onErrAction = n
-    inc onErrAction
-    genCallCanRaise c, n
-    c.add Semicolon
-    if onErrAction.kind != DotToken:
-      genOnError(c, onErrAction)
-  of ProcS, TypeS:
-    error c.m, "expected statement but got: ", n
-  of KeepovfS:
-    genKeepOverflow c, n
+      if onErrAction.kind != DotToken:
+        genOnError(c, onErrAction)
+    of ProcS, TypeS:
+      error c.m, "expected statement but got: ", n
+    of KeepovfS:
+      genKeepOverflow c, n

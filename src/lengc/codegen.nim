@@ -17,7 +17,7 @@ when defined(nimony):
 
 import std / [assertions, syncio, tables, sets, intsets, formatfloat, packedsets]
 from std / syncio import readFile, writeFile
-from std / os import changeFileExt, splitFile, extractFilename, fileExists
+from std / os import changeFileExt, splitFile, extractFilename, fileExists, absolutePath
 import ".." / lib / vfs
 from std / sequtils import insert
 
@@ -27,6 +27,7 @@ import ".." / lib / intrinsics      # the shared `{.instruction.}` / `{.intrinsi
 import mangler
 import cprelude
 import noptions
+import csourcemap
 import ".." / lib / symparser
 import typenav, nifmodules                 # nifcore MainModule + getType (local)
 
@@ -122,8 +123,11 @@ type
     includedHeaders: IntSet
     protos: seq[Token]
     data: seq[Token]
+    dataInfos: seq[NifLineInfo]
     code: seq[Token]
+    codeInfos: seq[NifLineInfo]
     init: seq[Token]
+    initInfos: seq[NifLineInfo]
     fileIds: PackedSet[FileId]
     tokens: BiTable[Token, string]
     headerFile: seq[Token]
@@ -134,30 +138,92 @@ type
     objConstrNeedsType: bool
     bits: int
     currentProc: CurrentProc
+    trackSourceMap: bool
+    curInfo: NifLineInfo
 
 proc initGeneratedCode*(m: sink MainModule, flags: set[GenFlag]; bits: int): GeneratedCode =
+  let trackSm = m.config != nil and optSourceMap in m.config.options
   result = GeneratedCode(m: m, code: @[], tokens: initBiTable[Token, string](),
       fileIds: initPackedSet[FileId](), flags: flags, inToplevel: true,
-      objConstrNeedsType: true, bits: bits)
+      objConstrNeedsType: true, bits: bits, trackSourceMap: trackSm)
   fillTokenTable(result.tokens)
 
 func add*(c: var GeneratedCode; t: PredefinedToken) {.inline.} =
   c.code.add Token(t)
+  if c.trackSourceMap:
+    c.codeInfos.add c.curInfo
 
 proc add*(c: var GeneratedCode; s: string) {.inline.} =
   c.code.add c.tokens.getOrIncl(s)
+  if c.trackSourceMap:
+    c.codeInfos.add c.curInfo
+
+proc truncateCode(c: var GeneratedCode; newLen: int) {.inline.} =
+  setLen c.code, newLen
+  if c.trackSourceMap:
+    setLen c.codeInfos, newLen
+
+proc insertCodeTok(c: var GeneratedCode; tok: Token; pos: int) {.inline.} =
+  c.code.insert([tok], pos)
+  if c.trackSourceMap:
+    c.codeInfos.insert([c.curInfo], pos)
+
+proc insertCodeToks(c: var GeneratedCode; toks: seq[Token]; pos: int) =
+  c.code.insert(toks, pos)
+  if c.trackSourceMap:
+    var infos = newSeq[NifLineInfo](toks.len)
+    c.codeInfos.insert(infos, pos)
+
+proc deleteCodeTok(c: var GeneratedCode; pos: int) {.inline.} =
+  c.code.delete(pos)
+  if c.trackSourceMap:
+    c.codeInfos.delete(pos)
+
+template withLineInfo(c: var GeneratedCode; li: NifLineInfo; body: untyped) =
+  if c.trackSourceMap and li.isValid:
+    let savedLineInfo = c.curInfo
+    c.curInfo = li
+    body
+    c.curInfo = savedLineInfo
+  else:
+    body
 
 type
   CppFile = object
     buf: string  # write to buffer, then to the file at the end
+    line: int    # 0-based line cursor in `buf`
+    col: int     # 0-based column cursor in `buf`
 
-func write(f: var CppFile; s: string) = f.buf.add s
-func write(f: var CppFile; c: char) = f.buf.add c
+func write(f: var CppFile; s: string) =
+  f.buf.add s
+  for ch in s:
+    if ch == '\n':
+      inc f.line
+      f.col = 0
+    else:
+      inc f.col
 
-func writeTokenSeq(f: var CppFile; s: seq[Token]; c: GeneratedCode) =
+func write(f: var CppFile; c: char) =
+  f.buf.add c
+  if c == '\n':
+    inc f.line
+    f.col = 0
+  else:
+    inc f.col
+
+proc writeTokenSeq(f: var CppFile; s: seq[Token]; c: GeneratedCode;
+                   infos: seq[NifLineInfo] = @[];
+                   resolvedFiles: seq[string] = @[];
+                   sm: ptr V3SourceMap = nil) =
   var indent = 0
   for i in 0..<s.len:
     let x = s[i]
+    if sm != nil and i < infos.len and infos[i].isValid and
+       x != Token(NewLine) and x != Token(Space) and x != Token(EmptyToken):
+      let fid = int(infos[i].file)
+      if fid >= 0 and fid < resolvedFiles.len:
+        sm[].recordSegment(f.line, f.col, infos[i].file, resolvedFiles[fid],
+                           infos[i].line, infos[i].col)
     case x
     of Token(CurlyLe):
       inc indent
@@ -482,7 +548,7 @@ proc genVarPragmas(c: var GeneratedCode; n: var Cursor): set[LengPragma] =
     error c.m, "expected pragmas but got: ", n
 
 proc genCLineDir(c: var GeneratedCode; info: NifLineInfo) =
-  if optLineDir in c.m.config.options and info.isValid:
+  if optLineDir in c.m.config.options and optSourceMap notin c.m.config.options and info.isValid:
     let id = info.file
     let line = info.line
     let name = "FX_" & $(int id)
@@ -499,14 +565,18 @@ template moveToDataSection(body: untyped) {.dirty.} =
   body
   for i in oldLen ..< c.code.len:
     c.data.add c.code[i]
-  setLen c.code, oldLen
+    if c.trackSourceMap:
+      c.dataInfos.add c.codeInfos[i]
+  c.truncateCode oldLen
 
 template moveToInitSection(body: untyped) {.dirty.} =
   let oldLen = c.code.len
   body
   for i in oldLen ..< c.code.len:
     c.init.add c.code[i]
-  setLen c.code, oldLen
+    if c.trackSourceMap:
+      c.initInfos.add c.codeInfos[i]
+  c.truncateCode oldLen
 
 include genexprs
 
@@ -579,74 +649,82 @@ func hasPragma(n: Cursor; p: LengPragma): bool =
       skip n
 
 proc genVarDecl(c: var GeneratedCode; n: var Cursor; vk: VarKind; toExtern = false; useStatic = false) =
-  genCLineDir(c, info(n))
-  var d = takeVarDecl(n)
-  if d.name.kind == SymbolDef:
-    let lit = d.name.symId
-    # Infer the variable's type from its initializer when the explicit type
-    # slot is empty. Leng has no general var-type inference; the tree
-    # optimizers (cse / induction_variables) synthesize `(var :t . . (addr
-    # expr))` without spelling out the pointer type, and without this the
-    # empty slot degrades to `void`, so the `(deref t)` uses produce invalid C.
-    var typ = d.typ
-    if typ.kind == DotToken and d.value.kind != DotToken:
-      typ = getNominalType(c.m, d.value)
-    c.m.registerLocal(lit, typ)
-    var skipDecl = false
-    let name = mangleDecl(c, d.name, d.pragmas, skipDecl)
-    let beforeDecl = c.code.len
+  let declInfo = info(n)
+  withLineInfo(c, declInfo):
+    genCLineDir(c, declInfo)
+    var d = takeVarDecl(n)
+    if d.name.kind == SymbolDef:
+      let lit = d.name.symId
+      # Infer the variable's type from its initializer when the explicit type
+      # slot is empty. Leng has no general var-type inference; the tree
+      # optimizers (cse / induction_variables) synthesize `(var :t . . (addr
+      # expr))` without spelling out the pointer type, and without this the
+      # empty slot degrades to `void`, so the `(deref t)` uses produce invalid C.
+      var typ = d.typ
+      if typ.kind == DotToken and d.value.kind != DotToken:
+        typ = getNominalType(c.m, d.value)
+      c.m.registerLocal(lit, typ)
+      var skipDecl = false
+      let name = mangleDecl(c, d.name, d.pragmas, skipDecl)
+      let beforeDecl = c.code.len
 
-    # C++ gives a namespace-scope `const` internal linkage: without `extern` its
-    # definition is invisible to the other modules, which declare it `extern`.
-    let cppConstDef = vk == IsConst and not toExtern and not useStatic and
-      c.m.config.backend == backendCpp and not isImportC(c.m, d.name)
-    # An `exportc` global gets C linkage in C++, as an `exportc` proc does. Its
-    # declarations take `extern "C"` alone (which implies `extern`); its definition
-    # goes in an `extern "C" { }` block, as the single-declaration form would make
-    # it a declaration.
-    let cppExportc = vk != IsLocal and not useStatic and c.m.config.backend == backendCpp and
-      hasPragma(d.pragmas, ExportcP)
-    if cppExportc and toExtern:
-      c.add "NIM_EXTERNC "
-    elif toExtern or isImportC(c.m, d.name) or cppConstDef:
-      c.add ExternKeyword
+      # C++ gives a namespace-scope `const` internal linkage: without `extern` its
+      # definition is invisible to the other modules, which declare it `extern`.
+      let cppConstDef = vk == IsConst and not toExtern and not useStatic and
+        c.m.config.backend == backendCpp and not isImportC(c.m, d.name)
+      # An `exportc` global gets C linkage in C++, as an `exportc` proc does. Its
+      # declarations take `extern "C"` alone (which implies `extern`); its definition
+      # goes in an `extern "C" { }` block, as the single-declaration form would make
+      # it a declaration.
+      let cppExportc = vk != IsLocal and not useStatic and c.m.config.backend == backendCpp and
+        hasPragma(d.pragmas, ExportcP)
+      if cppExportc and toExtern:
+        c.add "NIM_EXTERNC "
+      elif toExtern or isImportC(c.m, d.name) or cppConstDef:
+        c.add ExternKeyword
 
-    if vk == IsThreadlocal:
-      c.add "__thread "
-    genType c, typ, name, isConst = vk == IsConst
-    let flags = genVarPragmas(c, d.pragmas)
-    if not toExtern and (StaticP in flags or useStatic):
-      if cppConstDef: c.code.delete(beforeDecl)  # `static` and `extern` exclude each other
-      c.code.insert([Token(StaticKeyword)], beforeDecl)
-    let beforeInit = c.code.len
+      if vk == IsThreadlocal:
+        c.add "__thread "
+      genType c, typ, name, isConst = vk == IsConst
+      let flags = genVarPragmas(c, d.pragmas)
+      if not toExtern and (StaticP in flags or useStatic):
+        if cppConstDef: c.deleteCodeTok(beforeDecl)  # `static` and `extern` exclude each other
+        c.insertCodeTok(Token(StaticKeyword), beforeDecl)
+      let beforeInit = c.code.len
 
-    var value = d.value
-    let mustMoveToInit = (vk == IsGlobal and not isLiteral(value))
-    if toExtern:
-      c.add Semicolon
+      var value = d.value
+      let mustMoveToInit = (vk == IsGlobal and not isLiteral(value))
+      if toExtern:
+        c.add Semicolon
+      else:
+        if vk != IsLocal and not mustMoveToInit: c.objConstrNeedsType = false
+        genVarInitValue c, d.value
+        if vk != IsLocal and not mustMoveToInit: c.objConstrNeedsType = true
+
+      if skipDecl:
+        c.truncateCode beforeDecl
+      elif vk == IsLocal and c.inToplevel:
+        for i in beforeDecl ..< c.code.len:
+          c.init.add c.code[i]
+          if c.trackSourceMap:
+            c.initInfos.add c.codeInfos[i]
+        c.truncateCode beforeDecl
+        c.add Semicolon
+      elif mustMoveToInit and not toExtern:
+        c.init.add c.tokens.getOrIncl(name)
+        if c.trackSourceMap:
+          c.initInfos.add c.curInfo
+        for i in beforeInit ..< c.code.len:
+          c.init.add c.code[i]
+          if c.trackSourceMap:
+            c.initInfos.add c.codeInfos[i]
+        c.truncateCode beforeInit
+        c.add Semicolon
+      if cppExportc and not toExtern and not skipDecl:
+        c.insertCodeTok(c.tokens.getOrIncl("NIM_EXTERNC {"), beforeDecl)
+        c.add "}"
     else:
-      if vk != IsLocal and not mustMoveToInit: c.objConstrNeedsType = false
-      genVarInitValue c, d.value
-      if vk != IsLocal and not mustMoveToInit: c.objConstrNeedsType = true
-
-    if skipDecl:
-      setLen c.code, beforeDecl
-    elif vk == IsLocal and c.inToplevel:
-      for i in beforeDecl ..< c.code.len:
-        c.init.add c.code[i]
-      setLen c.code, beforeDecl
-      c.add Semicolon
-    elif mustMoveToInit and not toExtern:
-      c.init.add c.tokens.getOrIncl(name)
-      for i in beforeInit ..< c.code.len:
-        c.init.add c.code[i]
-      setLen c.code, beforeInit
-      c.add Semicolon
-    if cppExportc and not toExtern and not skipDecl:
-      c.code.insert([c.tokens.getOrIncl("NIM_EXTERNC {")], beforeDecl)
-      c.add "}"
-  else:
-    error c.m, "expected SymbolDef but got: ", d.name
+      error c.m, "expected SymbolDef but got: ", d.name
 
 include genstmts
 
@@ -664,129 +742,131 @@ proc overflowDeclTokens(c: var GeneratedCode): seq[Token] =
   ]
 
 proc genProcDecl(c: var GeneratedCode; n: var Cursor; isExtern: bool) =
-  c.m.openScope()
-  c.inToplevel = false
-  let oldProc = c.currentProc
-  c.currentProc = CurrentProc(needsOverflowFlag: false)
-  let signatureBegin = c.code.len
-  var prc = takeProcDecl(n)
+  let procInfo = info(n)
+  withLineInfo(c, procInfo):
+    c.m.openScope()
+    c.inToplevel = false
+    let oldProc = c.currentProc
+    c.currentProc = CurrentProc(needsOverflowFlag: false)
+    let signatureBegin = c.code.len
+    var prc = takeProcDecl(n)
 
-  let prag = parseProcPragmas(c, prc.pragmas)
-  if prag.flags * {AssemblerP, NakedP} != {}:
-    errorAt c.m, "the C backend cannot compile an `{.assembler.}` proc; it must " &
-      "be assembled by arkham and linked as an object (see doc/asm-c-interop.md)",
-      prc.name
-  if InterruptP in prag.flags:
-    errorAt c.m, "the C backend has no interrupt table to install an `{.interrupt.}` " &
-      "handler in; use `{.exportc: \"...\".}` to bind one by name against a " &
-      "startup file, or compile it with arkham",
-      prc.name
-  if {ImportcP, ImportcppP} * prag.flags != {} and InlineP notin prag.flags and
-      prc.body.kind != DotToken:
-    # The back end emits only a declaration for an imported proc; a body here
-    # is a hexer bug, not something to drop silently.
-    errorAt c.m, "BUG: imported proc reached Leng with a body", prc.name
-  if prag.flags * {InstructionP, IntrinsicP} != {}:
-    # No C declaration: an intrinsic has no definition to link against, and
-    # every application of it is an `(instr …)` lowered at the use site.
-    # Undo every piece of entry state, `inToplevel` included: the normal exit
-    # restores it, and leaving it false here would make the rest of the module
-    # think it is inside a proc — so a later module-scope `(var …)` would stop
-    # being routed into `c.init` and land at file scope with its initializer.
-    c.code.setLen signatureBegin
-    c.m.closeScope()
-    c.inToplevel = true
-    c.currentProc = oldProc
-    return
-  if InlineP in prag.flags:
-    c.add StaticKeyword
-    c.add "inline "
-  else:
-    if ExportcP in prag.flags and c.m.config.backend == backendCpp:
-      # C++ would mangle the exported name: an `exportc` proc gets C linkage, as
-      # in Nim, in every module that declares it. The single-declaration form of
-      # `extern "C"` implies `extern`, and C++ rejects the two together.
-      c.add "NIM_EXTERNC "
-    elif isExtern:
-      c.add ExternKeyword
-    if NoinlineP in prag.flags:
-      c.add "N_NOINLINE "
-
-  let name: string
-  if prag.callConv != NoCallConv:
-    c.add callingConvToStr(prag.callConv)
-    c.add ParLe
-    if prc.returnType.kind == DotToken:
-      c.add "void"
+    let prag = parseProcPragmas(c, prc.pragmas)
+    if prag.flags * {AssemblerP, NakedP} != {}:
+      errorAt c.m, "the C backend cannot compile an `{.assembler.}` proc; it must " &
+        "be assembled by arkham and linked as an object (see doc/asm-c-interop.md)",
+        prc.name
+    if InterruptP in prag.flags:
+      errorAt c.m, "the C backend has no interrupt table to install an `{.interrupt.}` " &
+        "handler in; use `{.exportc: \"...\".}` to bind one by name against a " &
+        "startup file, or compile it with arkham",
+        prc.name
+    if {ImportcP, ImportcppP} * prag.flags != {} and InlineP notin prag.flags and
+        prc.body.kind != DotToken:
+      # The back end emits only a declaration for an imported proc; a body here
+      # is a hexer bug, not something to drop silently.
+      errorAt c.m, "BUG: imported proc reached Leng with a body", prc.name
+    if prag.flags * {InstructionP, IntrinsicP} != {}:
+      # No C declaration: an intrinsic has no definition to link against, and
+      # every application of it is an `(instr …)` lowered at the use site.
+      # Undo every piece of entry state, `inToplevel` included: the normal exit
+      # restores it, and leaving it false here would make the rest of the module
+      # think it is inside a proc — so a later module-scope `(var …)` would stop
+      # being routed into `c.init` and land at file scope with its initializer.
+      c.truncateCode signatureBegin
+      c.m.closeScope()
+      c.inToplevel = true
+      c.currentProc = oldProc
+      return
+    if InlineP in prag.flags:
+      c.add StaticKeyword
+      c.add "inline "
     else:
-      genType c, prc.returnType
-    c.add Comma
-    if prag.attr != StrId(0):
-      c.add "__attribute__((" & c.m.pool.strings[prag.attr] & ")) "
-    name = genSymDef(c, prc.name, prag, isProc = true)
-    c.add ParRi
-  else:
-    if prc.returnType.kind == DotToken:
-      c.add "void"
-    else:
-      genType c, prc.returnType
-    c.add Space
-    if prag.attr != StrId(0):
-      c.add "__attribute__((" & c.m.pool.strings[prag.attr] & ")) "
-    name = genSymDef(c, prc.name, prag, isProc = true)
+      if ExportcP in prag.flags and c.m.config.backend == backendCpp:
+        # C++ would mangle the exported name: an `exportc` proc gets C linkage, as
+        # in Nim, in every module that declares it. The single-declaration form of
+        # `extern "C"` implies `extern`, and C++ rejects the two together.
+        c.add "NIM_EXTERNC "
+      elif isExtern:
+        c.add ExternKeyword
+      if NoinlineP in prag.flags:
+        c.add "N_NOINLINE "
 
-  c.add ParLe
-
-  var params = 0
-  if prc.params.kind != DotToken:
-    var p = prc.params
-    p.loopInto:
-      if params > 0: c.add Comma
-      genParam c, p
-      inc params
-
-  if params == 0:
-    c.add "void"
-  c.add ParRi
-
-  if {NodeclP, HeaderP} * prag.flags != {}:
-    c.code.setLen signatureBegin
-  elif InlineP notin prag.flags and (isExtern or {ImportcP, ImportcppP} * prag.flags != {}):
-    # External/imported function without body - just prototype
-    if isBareImportProc(prag):
-      # Bind the mangled identifier to the real symbol. The identifier never
-      # collides with a header's prototype for the same libc function, which
-      # matters since inliner splices carry bare-importc references into
-      # arbitrary modules (measured: `write` vs <unistd.h> in threads/cps).
-      var asmName = ""
-      if prag.extern != StrId(0):
-        asmName = c.m.pool.strings[prag.extern]
+    let name: string
+    if prag.callConv != NoCallConv:
+      c.add callingConvToStr(prag.callConv)
+      c.add ParLe
+      if prc.returnType.kind == DotToken:
+        c.add "void"
       else:
-        asmName = c.m.pool.symBasename(prc.name.symId)
-      c.add " __asm__(NIM_ASM_PREFIX "
-      c.add makeCString(asmName)
-      c.add ")"
-    for i in signatureBegin ..< c.code.len:
-      c.protos.add c.code[i]
-    c.protos.add Token Semicolon
-    c.code.setLen signatureBegin  # Remove signature from code since it's now in protos
-  else:
-    # Local function with body - generate prototype if requested by other modules
-    if c.requestedSyms.contains(prc.name.symId):
+        genType c, prc.returnType
+      c.add Comma
+      if prag.attr != StrId(0):
+        c.add "__attribute__((" & c.m.pool.strings[prag.attr] & ")) "
+      name = genSymDef(c, prc.name, prag, isProc = true)
+      c.add ParRi
+    else:
+      if prc.returnType.kind == DotToken:
+        c.add "void"
+      else:
+        genType c, prc.returnType
+      c.add Space
+      if prag.attr != StrId(0):
+        c.add "__attribute__((" & c.m.pool.strings[prag.attr] & ")) "
+      name = genSymDef(c, prc.name, prag, isProc = true)
+
+    c.add ParLe
+
+    var params = 0
+    if prc.params.kind != DotToken:
+      var p = prc.params
+      p.loopInto:
+        if params > 0: c.add Comma
+        genParam c, p
+        inc params
+
+    if params == 0:
+      c.add "void"
+    c.add ParRi
+
+    if {NodeclP, HeaderP} * prag.flags != {}:
+      c.truncateCode signatureBegin
+    elif InlineP notin prag.flags and (isExtern or {ImportcP, ImportcppP} * prag.flags != {}):
+      # External/imported function without body - just prototype
+      if isBareImportProc(prag):
+        # Bind the mangled identifier to the real symbol. The identifier never
+        # collides with a header's prototype for the same libc function, which
+        # matters since inliner splices carry bare-importc references into
+        # arbitrary modules (measured: `write` vs <unistd.h> in threads/cps).
+        var asmName = ""
+        if prag.extern != StrId(0):
+          asmName = c.m.pool.strings[prag.extern]
+        else:
+          asmName = c.m.pool.symBasename(prc.name.symId)
+        c.add " __asm__(NIM_ASM_PREFIX "
+        c.add makeCString(asmName)
+        c.add ")"
       for i in signatureBegin ..< c.code.len:
         c.protos.add c.code[i]
       c.protos.add Token Semicolon
+      c.truncateCode signatureBegin  # Remove signature from code since it's now in protos
+    else:
+      # Local function with body - generate prototype if requested by other modules
+      if c.requestedSyms.contains(prc.name.symId):
+        for i in signatureBegin ..< c.code.len:
+          c.protos.add c.code[i]
+        c.protos.add Token Semicolon
 
-    c.add CurlyLe
-    let beforeBody = c.code.len
-    genStmt c, prc.body
-    if c.currentProc.needsOverflowFlag:
-      let ovfDecl = overflowDeclTokens(c)
-      c.code.insert(ovfDecl, beforeBody)
-    c.add CurlyRi
-  c.m.closeScope()
-  c.inToplevel = true
-  c.currentProc = oldProc
+      c.add CurlyLe
+      let beforeBody = c.code.len
+      genStmt c, prc.body
+      if c.currentProc.needsOverflowFlag:
+        let ovfDecl = overflowDeclTokens(c)
+        c.insertCodeToks(ovfDecl, beforeBody)
+      c.add CurlyRi
+    c.m.closeScope()
+    c.inToplevel = true
+    c.currentProc = oldProc
 
 template genForeignDataDecl(body: untyped) {.dirty.} =
   # Foreign var/const/gvar/tvar `extern` declarations are emitted by `genVar`
@@ -801,6 +881,8 @@ template genForeignDataDecl(body: untyped) {.dirty.} =
   for i in before ..< c.data.len:
     c.protos.add c.data[i]
   setLen c.data, before
+  if c.trackSourceMap:
+    setLen c.dataInfos, before
 
 proc genImportedSyms(c: var GeneratedCode) =
   # needs a good old fixpoint iteration as we expand the graph of imported symbols.
@@ -833,7 +915,7 @@ proc genNodecl(c: var GeneratedCode; n: var Cursor) =
     else:
       error c.m, "expected declaration for `nodecl` but got: ", n
     while n.hasMore: skip n
-  c.code.setLen signatureBegin
+  c.truncateCode signatureBegin
 
 proc genToplevel(c: var GeneratedCode; n: var Cursor) =
   # ExternDecl ::= (imp ProcDecl | VarDecl | ConstDecl)
@@ -915,6 +997,17 @@ func emitRuntimeMetadataC(f: var CppFile; mm: string) =
   f.write "#  endif\n"
   f.write "#endif\n"
 
+proc resolveFileTable(m: MainModule): seq[string] =
+  let n = m.pool.filenames.len
+  result = newSeq[string](n + 1)
+  for i in 1 .. n:
+    let rf = realFile(m.pool.filenames[FileId(i)])
+    if rf.len > 0:
+      try:
+        result[i] = absolutePath(rf)
+      except:
+        result[i] = rf
+
 proc generateCode*(s: var State, inp, outp: string; flags: set[GenFlag]) =
   var m = load(inp)
   m.config = s.config
@@ -925,13 +1018,27 @@ proc generateCode*(s: var State, inp, outp: string; flags: set[GenFlag]) =
   var n = beginRead(c.m.src)
   traverseCode c, n
 
+  assert(not c.trackSourceMap or c.code.len == c.codeInfos.len)
+  assert(not c.trackSourceMap or c.init.len == c.initInfos.len)
+  assert(not c.trackSourceMap or c.data.len == c.dataInfos.len)
+
   let realCode = move c.code
+  let realCodeInfos = move c.codeInfos
   # now that we have seen the full code, we also know all the involved types:
   var co = TypeOrder()
   traverseTypes(c.m, co)
 
   generateTypes(c, co)
   let typeDecls = move c.code
+  c.codeInfos.setLen 0
+
+  var sm: V3SourceMap
+  var resolvedFiles: seq[string] = @[]
+  var smPtr: ptr V3SourceMap = nil
+  if c.trackSourceMap:
+    sm = initV3SourceMap(extractFilename(outp))
+    resolvedFiles = resolveFileTable(c.m)
+    smPtr = addr sm
 
   var f = CppFile()
   f.write "/* Generated by Nimony (lengc) */\n"
@@ -942,25 +1049,31 @@ proc generateCode*(s: var State, inp, outp: string; flags: set[GenFlag]) =
     emitRuntimeMetadataC(f, c.m.config.mm)
 
   writeTokenSeq f, c.includes, c
-  if optLineDir in c.m.config.options:
+  if optLineDir in c.m.config.options and optSourceMap notin c.m.config.options:
     writeLineDir f, c
   writeTokenSeq f, typeDecls, c
   # so that v-tables can be generated protos must be written before data:
   writeTokenSeq f, c.protos, c
-  writeTokenSeq f, c.data, c
-  writeTokenSeq f, realCode, c
+  writeTokenSeq f, c.data, c, c.dataInfos, resolvedFiles, smPtr
+  writeTokenSeq f, realCode, c, realCodeInfos, resolvedFiles, smPtr
 
   if c.init.len > 0:
-    f.write "static void __attribute__((constructor)) init(void) {"
+    f.write "static void __attribute__((constructor)) init(void) {\n"
     if c.currentProc.needsOverflowFlag:
       let ovfDecl = overflowDeclTokens(c)
       c.init.insert(ovfDecl, 0)
-    writeTokenSeq f, c.init, c
+      if c.trackSourceMap:
+        var ovfInfos = newSeq[NifLineInfo](ovfDecl.len)
+        c.initInfos.insert(ovfInfos, 0)
+    writeTokenSeq f, c.init, c, c.initInfos, resolvedFiles, smPtr
     f.write "}\n\n"
 
   # Always written: the `.c` file is no interface file, its one consumer is
   # this module's C compiler (doc/internals/ic.md).
   vfsWrite outp, f.buf
+
+  if c.trackSourceMap:
+    vfsWrite outp & ".map", sm.serialize()
 
   if c.headerFile.len > 0:
     let selectHeader = outp.changeFileExt(".h")

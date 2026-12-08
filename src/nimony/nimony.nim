@@ -122,6 +122,8 @@ Options:
                              opt:none -> -O0)
   -g, --debugInfo[:on|off]  emit full debug information (-g3) and disable
                             optimizations (-O0)
+  --sourcemap:on|off        emit Source Map V3 (.c.map) sidecars for C backend
+                            (default: off)
   --inlineframes:on|off     record which template an expansion came from, so a
                             debug build shows template calls as inlined frames
                             (default: off)

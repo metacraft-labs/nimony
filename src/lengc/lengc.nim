@@ -41,6 +41,7 @@ Options:
   --cc:SYMBOL               specify the C compiler
   --opt:none|speed|size     optimize not at all or for speed|size
   --lineDir:on|off          generation of #line directive on|off
+  --sourcemap:on|off        generation of Source Map V3 (.c.map) sidecars on|off
   --bits:N                  `(i -1)` has N bits; possible values: 64, 32, 16
   --mm:STRATEGY             memory management strategy name for runtime metadata
   --nimcache:PATH           set the path used for generated files
@@ -168,6 +169,14 @@ proc handleCmdLine() =
           s.config.options.incl optLineDir
         of "off":
           s.config.options.excl optLineDir
+        else:
+          quit "'on', 'off' expected, but '" & val & "' found"
+      of "sourcemap":
+        case val.normalize
+        of "", "on":
+          s.config.options.incl optSourceMap
+        of "off":
+          s.config.options.excl optSourceMap
         else:
           quit "'on', 'off' expected, but '" & val & "' found"
       of "nimcache":

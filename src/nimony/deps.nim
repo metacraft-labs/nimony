@@ -1458,6 +1458,8 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC, 
         b.addStrLit "--compileOnly"
         b.addStrLit "--bits:" & $c.config.bits
         b.addStrLit "--mm:" & c.config.mmName
+        if c.config.sourceMap:
+          b.addStrLit "--sourcemap:on"
         for fact in platformFacts(c.config):
           b.addStrLit "--plat:" & fact
         b.addKeyw "args"
@@ -2343,6 +2345,7 @@ proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =
     b.withTree "opt":
       b.addStrLit $c.config.optLevel
     if c.config.debugInfo: b.addKeyw "debugInfo"
+    if c.config.sourceMap: b.addKeyw "sourceMap"
     b.withTree "cc":
       b.addStrLit c.config.cc
     b.withTree "linker":
