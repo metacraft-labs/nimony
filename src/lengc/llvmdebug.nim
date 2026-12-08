@@ -71,8 +71,9 @@ proc getOrCreateDIFileByName(c: var LLVMCode; path: string): int =
   c.debug.fileIdsByName[path] = result
   # First real source file → create the compile unit using this file
   if c.debug.cuId == 0:
+    let producer = nimRuntimeProducer(c.m.config.mm)
     c.debug.cuId = c.addMetadata("distinct !DICompileUnit(language: DW_LANG_C99, file: !" &
-      $result & ", producer: \"lengc\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
+      $result & ", producer: \"" & producer & "\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
 
 proc getOrCreateDIFile(c: var LLVMCode; fid: FileId): int =
   ## Get or create a DIFile metadata node for the given FileId.

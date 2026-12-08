@@ -32,6 +32,7 @@ type
     nifcacheDir*: string
     outputFile*: string
     appType*: AppType
+    mm*: string
 
   State* = object
     config*: ConfigRef
@@ -63,4 +64,31 @@ template getCompilerConfig*(config: ConfigRef): (string, string) =
     quit "unreachable"
 
 const ExtAction*: array[Action, string] = ["", ".c", ".cpp", ".S", ".ll"]
+
+func sanitizeJsonStr(s: string): string =
+  result = ""
+  for ch in s:
+    case ch
+    of '"', '\\':
+      result.add '\\'
+      result.add ch
+    of '\0'..'\31':
+      discard
+    else:
+      result.add ch
+
+func nimRuntimePayload*(mm: string): string =
+  ## Magic-prefixed NUL-terminated JSON metadata embedded once per binary in
+  ## `.note.nim.runtime` (ELF) / `__TEXT,__nim_runtime` (Mach-O) / `.nimrt` (PE).
+  let mmVal = if mm.len > 0: sanitizeJsonStr(mm) else: "atomicarc"
+  result = "NIMRT\0{\"runtime\":\"nimony\",\"abi\":1,\"mm\":\"" & mmVal &
+    "\",\"string\":\"sso16\",\"seq\":\"direct\",\"ref\":\"header\",\"mangling\":\"lengc\"}\0"
+
+func nimRuntimeProducer*(mm: string): string =
+  ## DWARF DW_AT_producer string emitted by lengc's LLVM backend.
+  if mm.len > 0:
+    "Nimony (lengc) mm=" & sanitizeJsonStr(mm)
+  else:
+    "Nimony (lengc)"
+
 

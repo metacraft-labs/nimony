@@ -171,6 +171,7 @@ type
     exportAll*: bool  # `--exportAll`: wasm only. Every function is also exported
                       # as `dbg$<name>`. Forwarded to jorogumo as --export-all.
     optLevel*: OptLevel
+    debugInfo*: bool  # -g / --debugInfo: emit debug info (-g3) and default to -O0
     noValidate*: bool # skip running the validator on plugin sources
     verbose*: bool    # --verbose: dump Final IR on contract/init failures
     keepSemTree*: bool # --keepsemtree: also write `<mod>.sem.nif`, the tree

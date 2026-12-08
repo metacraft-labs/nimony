@@ -1457,6 +1457,7 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC, 
         b.addStrLit $c.config.backend
         b.addStrLit "--compileOnly"
         b.addStrLit "--bits:" & $c.config.bits
+        b.addStrLit "--mm:" & c.config.mmName
         for fact in platformFacts(c.config):
           b.addStrLit "--plat:" & fact
         b.addKeyw "args"
@@ -1561,6 +1562,8 @@ proc generateFinalBuildFile(c: DepContext; commandLineArgsLengc: string; passC, 
       of optNone:  ccArgs.add "-O0"
       of optSize:  ccArgs.add "-Os"
       of optSpeed: ccArgs.add "-O3"
+      if c.config.debugInfo:
+        ccArgs.add "-g3"
       if passC.len > 0:
         for arg in passC.split(' '):
           if arg.len > 0:
@@ -2339,6 +2342,7 @@ proc addBackendKey(b: var Builder; c: DepContext; passC, passL: string) =
   b.withTree "backend":
     b.withTree "opt":
       b.addStrLit $c.config.optLevel
+    if c.config.debugInfo: b.addKeyw "debugInfo"
     b.withTree "cc":
       b.addStrLit c.config.cc
     b.withTree "linker":
@@ -2521,6 +2525,7 @@ proc buildGraphForEval*(config: NifConfig; mainNifFile: string; dependencyNifFil
       b.addStrLit findTool("lengc")
       b.addStrLit "c"
       b.addStrLit "--compileOnly"
+      b.addStrLit "--mm:" & config.mmName
       for fact in platformFacts(config):
         b.addStrLit "--plat:" & fact
       b.addKeyw "args"

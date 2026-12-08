@@ -120,6 +120,8 @@ Options:
   --opt:speed|size|none     C compiler optimization level
                             (default: -O1, opt:speed -> -O3, opt:size -> -Os,
                              opt:none -> -O0)
+  -g, --debugInfo[:on|off]  emit full debug information (-g3) and disable
+                            optimizations (-O0)
   --inlineframes:on|off     record which template an expansion came from, so a
                             debug build shows template calls as inlined frames
                             (default: off)

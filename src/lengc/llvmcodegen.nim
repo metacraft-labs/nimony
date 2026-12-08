@@ -950,6 +950,14 @@ proc generateLLVMCode*(s: var State; inp, outp: string; flags: set[LLVMGenFlag])
       isThreadLocal: true, isExternal: not isMain, initVal: llIntText("0", c.prim.i8))
   c.module.globals.add LLGlobal(name: "LENGC_OVF_", typ: c.prim.i8,
       isThreadLocal: true, isExternal: not isMain, initVal: llIntText("0", c.prim.i8))
+  if isMain:
+    c.module.runtimeNotePayload = nimRuntimePayload(c.m.config.mm)
+    if "macosx" in c.m.facts or "ios" in c.m.facts:
+      c.module.runtimeNoteFormat = rnfMachO
+    elif "windows" in c.m.facts:
+      c.module.runtimeNoteFormat = rnfPE
+    else:
+      c.module.runtimeNoteFormat = rnfElf
 
   # Patch debug metadata onto the module before serialization
   if c.debug.metadata.len > 0:

@@ -260,6 +260,9 @@ type
     body*: LLType # nil => emit `= type opaque`
     packed*: bool
 
+  RuntimeNoteFormat* = enum
+    rnfNone, rnfElf, rnfMachO, rnfPE
+
   LLModule* = object
     typeDefs*: seq[LLNamedType] # named type definitions (dedup by name)
     globals*: seq[LLGlobal]
@@ -267,6 +270,8 @@ type
     funcs*: seq[LLFunc]
     initFunc*: LLFunc           # the @lengc_init global constructor
     hasInitBody*: bool
+    runtimeNotePayload*: string # NIMRT\0{...}\0 metadata payload (main module only)
+    runtimeNoteFormat*: RuntimeNoteFormat
     metadata*: seq[string]      # raw metadata nodes (final, handed to serializer)
     cuId*: int                  # DICompileUnit metadata id
     dwarfVerId*: int            # !"Dwarf Version" module.flags id

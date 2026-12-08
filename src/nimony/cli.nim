@@ -244,5 +244,14 @@ proc parseCommonOption*(key, val: string; config: var NifConfig;
     of "size":  config.optLevel = optSize
     of "none":  config.optLevel = optNone
     else: quit "invalid value for --opt; expected speed, size, or none"
+  of "g", "debuginfo":
+    forwardArg = false
+    case normalize(val)
+    of "", "on":
+      config.debugInfo = true
+      config.optLevel = optNone
+    of "off":
+      config.debugInfo = false
+    else: quit "invalid value for --debugInfo; expected on or off"
   else:
     result = false

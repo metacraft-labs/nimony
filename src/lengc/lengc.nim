@@ -42,6 +42,7 @@ Options:
   --opt:none|speed|size     optimize not at all or for speed|size
   --lineDir:on|off          generation of #line directive on|off
   --bits:N                  `(i -1)` has N bits; possible values: 64, 32, 16
+  --mm:STRATEGY             memory management strategy name for runtime metadata
   --nimcache:PATH           set the path used for generated files
   --app:console|gui|lib|staticlib
                             set the application type (default: console)
@@ -136,6 +137,8 @@ proc handleCmdLine() =
       of "os", "cpu", "plat":
         # platform facts for `(defined "a" ...)`: `--os:x`/`--cpu:x` imply `x`
         s.facts.add val
+      of "mm":
+        s.config.mm = val
       of "help", "h": writeHelp()
       of "version", "v": writeVersion()
       of "run", "r": toRun = true
