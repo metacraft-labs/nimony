@@ -48,6 +48,7 @@ type
     instId*: int # per forStmt
     tmpId*: int # per module
     resultSym*: SymId
+    iterUsedSyms*: HashSet[SymId] # existing + minted SymbolDefs during iterinliner
 
     localDeclCounters*: int
     activeChecks*: set[CheckMode]

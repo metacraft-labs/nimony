@@ -112,3 +112,110 @@ for path in walkDirRec(cacheDir):
 assert foundProgMap, "did not find tsourcemap_prog.nim in any .c.map"
 for expectedLine in [4, 5, 7, 10, 11, 12, 13, 15, 16]:
   assert expectedLine in mappedLines, "missing expected Nim line " & $expectedLine & " in " & $mappedLines
+
+# 3. Regression test: inline iterator inlining must preserve user-declared loop
+#    variable and loop-body local names in generated C / DWARF (no anonymous
+#    `X60Qii_*` renaming of user-named locals, even with outer shadowing or
+#    multi-yield iterators).
+let iterWorkDir = workDir / "iter_names"
+let iterProgPath = iterWorkDir / "titer_local_names.nim"
+let iterCacheDir = iterWorkDir / "cache"
+let iterExeOut = iterWorkDir / "titer_local_names".addFileExt(ExeExt)
+createDir(iterWorkDir)
+
+writeFile(iterProgPath, """import std/syncio
+
+iterator twoVals(): int {.inline.} =
+  yield 10
+  yield 20
+
+iterator pairRange(n: int): (int, int) {.inline.} =
+  var cur = 0
+  while cur < n:
+    yield (cur, cur * 10)
+    inc cur
+
+proc sumRange(n: int): int {.noinline.} =
+  let stepVal = 100
+  var total = stepVal
+  for idx in 0 ..< n:
+    let stepVal = idx * 3
+    let scaled_val = stepVal + 1
+    total += scaled_val
+  result = total
+
+proc sumLoop(n: int): int {.noinline.} =
+  var total = sumRange(n)
+  for item in twoVals():
+    let doubled = item * 2
+    total += doubled
+  for keyIdx, pairVal in pairRange(n):
+    let combined = keyIdx + pairVal
+    total += combined
+  result = total
+
+echo sumLoop(4)
+""")
+
+let iterCmd = quoteShell(nimonyExe) & " c -g --sourcemap:on --silentMake --nimcache:" &
+              quoteShell(iterCacheDir) & " -o:" & quoteShell(iterExeOut) & " " &
+              quoteShell(iterProgPath)
+let (iterBuildOut, iterBuildCode) = execCmdEx(iterCmd)
+assert iterBuildCode == 0, "iter_names nimony build failed:\n" & iterBuildOut
+
+let (iterRunOut, iterRunCode) = execCmdEx(quoteShell(iterExeOut))
+# 100 + (1+4+7+10) + (20+40) + (0+11+22+33) = 100 + 22 + 60 + 66 = 248
+assert iterRunCode == 0 and iterRunOut.strip == "248",
+  "unexpected iter_names output: " & iterRunOut
+
+proc findFuncBody(cSrc, namePrefix: string): string =
+  var pos = 0
+  while true:
+    let idx = cSrc.find(namePrefix, pos)
+    if idx < 0: return ""
+    let brace = cSrc.find('{', idx)
+    let semi = cSrc.find(';', idx)
+    if brace >= 0 and (semi < 0 or brace < semi):
+      var depth = 0
+      for i in brace ..< cSrc.len:
+        if cSrc[i] == '{': inc depth
+        elif cSrc[i] == '}':
+          dec depth
+          if depth == 0:
+            return cSrc[idx .. i]
+      return cSrc[idx .. ^1]
+    pos = idx + namePrefix.len
+
+var foundIterC = false
+var sumRangeBody = ""
+var sumLoopBody = ""
+for path in walkDirRec(iterCacheDir):
+  if path.endsWith(".c"):
+    let cSrc = readFile(path)
+    let rb = findFuncBody(cSrc, "sumRange_0_")
+    let lb = findFuncBody(cSrc, "sumLoop_0_")
+    if rb.len > 0 and lb.len > 0:
+      foundIterC = true
+      sumRangeBody = rb
+      sumLoopBody = lb
+      break
+
+assert foundIterC, "did not find generated sumRange/sumLoop C functions"
+for expectedDecl in ["NI64 idx_", "NI64 stepVal_", "NI64 scaledQ_val_"]:
+  assert expectedDecl in sumRangeBody,
+    "missing preserved local declaration `" & expectedDecl & "` in sumRange C:\n" & sumRangeBody
+# Zero anonymous `X60Qii_` local declarations in `for idx in 0 ..< n:`
+assert "NI64 X60Qii_" notin sumRangeBody,
+  "unexpected anonymous X60Qii_ local in sumRange C:\n" & sumRangeBody
+
+for expectedDecl in [
+  "NI64 item_",
+  "NI64 doubled_",
+  "NI64 keyIdx_",
+  "NI64 pairVal_",
+  "NI64 combined_",
+]:
+  assert expectedDecl in sumLoopBody,
+    "missing preserved local declaration `" & expectedDecl & "` in sumLoop C:\n" & sumLoopBody
+
+

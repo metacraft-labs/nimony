@@ -57,6 +57,46 @@ type
     names: Table[SymId, SymId]          ## renamed locals, labels, routines
     aliases: Table[SymId, LoopVarAlias] ## loop variables bound to a symbol
 
+proc collectExistingSymDefs(n: Cursor; used: var HashSet[SymId]) =
+  ## Record every `SymbolDef` already present in the module so fresh
+  ## user-named locals minted during iterator inlining (`<base>.<id>`)
+  ## never collide with an outer or sibling local of the same basename.
+  var c = n
+  if c.kind == SymbolDef:
+    used.incl c.symId
+  elif c.kind == TagLit:
+    c = sub(c)
+    while c.hasMore:
+      collectExistingSymDefs(c, used)
+      skip c
+
+proc isPreservableLocalBase(base: string): bool {.inline.} =
+  ## True when `base` is a plain user-declared local identifier (not a
+  ## compiler temporary with a backtick, not `_`, and containing no dots that
+  ## would turn `<base>.<id>` into a global NIF symbol).
+  if base.len == 0 or base[0] == '`' or base == "_":
+    return false
+  for ch in base:
+    if ch == '.' or ch == '`':
+      return false
+  result = true
+
+proc freshIterLocalSym(e: var EContext; orig: SymId): SymId =
+  ## Mint a fresh local `SymId` for a copy of a `for`-loop variable or
+  ## loop-body local. Preserves user-declared source basenames as standard
+  ## NIF local symbols (`<basename>.<disamb>`) so C/DWARF (`base_10`) and
+  ## LLVM DWARF (`base`) keep readable variable names instead of collapsing
+  ## to anonymous `` `ii.* `` temporaries, while compiler-generated temps
+  ## remain `` `ii.<id> ``.
+  let base = pool.symBasename(orig)
+  if not isPreservableLocalBase(base):
+    return pool.symId("`ii." & $e.getTmpId)
+  while true:
+    let cand = pool.symId(base & "." & $e.getTmpId)
+    if cand notin e.iterUsedSyms:
+      e.iterUsedSyms.incl cand
+      return cand
+
 proc connectSingleExprToLoopVar(e: var EContext; dest: var TokenBuf; c: var Cursor;
           forVar: Cursor; res: var BodyMapping) =
   let local = asLocal(forVar)
@@ -69,7 +109,7 @@ proc connectSingleExprToLoopVar(e: var EContext; dest: var TokenBuf; c: var Curs
   else:
     var typ = local.typ
     # Fresh SymId per yield expansion
-    let freshSym = pool.symId("`ii." & $e.getTmpId)
+    let freshSym = freshIterLocalSym(e, destSym)
     res.names[destSym] = freshSym
     createDecl(e, dest, freshSym, typ, c, info, VarS, needsAddr=false)
 
@@ -86,7 +126,7 @@ proc unpackTupleAccess(e: var EContext; dest: var TokenBuf; forVar: Cursor;
   # one resolves a symbol by name, so the second declaration took over the
   # first's storage and `for (f, l) in it()` read `f` from the wrong yield.
   let destSym = local.name.symId
-  let freshSym = pool.symId("`ii." & $e.getTmpId)
+  let freshSym = freshIterLocalSym(e, destSym)
   res.names[destSym] = freshSym
   var tupBuf = createTupleAccess(left, i, info)
   var tup = beginRead(tupBuf)
@@ -372,7 +412,9 @@ proc collectDefs(e: var EContext; n: Cursor; mapping: var Table[SymId, SymId]) =
     if n.stmtKind in {VarS, LetS, CursorS, PatternvarS, ResultS, LabS}:
       let d = n.childCursor
       if d.kind == SymbolDef:
-        mapping[d.symId] = pool.symId("`ii." & $e.getTmpId)
+        mapping[d.symId] =
+          if n.stmtKind == LabS: pool.symId("`ii." & $e.getTmpId)
+          else: freshIterLocalSym(e, d.symId)
     var it = sub(n)   # peek only, never left
     while it.hasMore:
       collectDefs(e, it, mapping)
@@ -385,7 +427,7 @@ proc mapUse(e: var EContext; mapping: var BodyMapping; s: SymId; inRoutine: bool
       result = a.target
     else:
       if a.own == SymId(0):
-        a.own = pool.symId("`ii." & $e.getTmpId)
+        a.own = freshIterLocalSym(e, s)
       result = a.own
   else:
     result = mapping.names.getOrDefault(s, s)
@@ -616,6 +658,110 @@ proc emitCoroForFir(e: var EContext; dest: var TokenBuf; forStmt: ForStmt) =
   emitForBody(e, dest, forStmt.body, noMapping, prefix)
   dest.addParRi() # close corofor
 
+proc collectIterLocalDefs(n: Cursor; owned: var HashSet[SymId]) =
+  ## Collect local variable `SymbolDef`s declared inside an expanded inline
+  ## iterator body (stopping at nested routine/type/macro/pragma boundaries).
+  if n.isTagLit and n.stmtKind notin {ProcS, FuncS, IteratorS, ConverterS,
+      MethodS, MacroS, TemplateS, TypeS, PragmasS}:
+    if n.stmtKind in {VarS, LetS, CursorS, PatternvarS, ResultS}:
+      let d = n.childCursor
+      if d.kind == SymbolDef:
+        owned.incl d.symId
+    var it = sub(n)
+    while it.hasMore:
+      collectIterLocalDefs(it, owned)
+      skip it
+
+proc collectYieldAliasRenames(e: var EContext; n: Cursor;
+                              forVars: seq[Cursor];
+                              owned: HashSet[SymId];
+                              renames: var Table[SymId, SymId]) =
+  ## When an inline iterator yields one of its own locals directly as a
+  ## `Symbol` (e.g. `iterator ..<` yielding its counter `i`),
+  ## `connectSingleExprToLoopVar` aliases the user's loop variable directly to
+  ## that iterator local without copying it. Renaming that iterator-owned local
+  ## to `<forVar>.<freshId>` preserves the user's loop variable name in C/LLVM
+  ## DWARF with zero extra copies.
+  if not n.isTagLit: return
+  if n.stmtKind == YldS:
+    var c = sub(n)
+    if forVars.len == 1:
+      if c.kind == Symbol and c.symId in owned and not renames.hasKey(c.symId) and
+         forVars[0].substructureKind notin {UnpacktupU, UnpackflatU}:
+        let local = asLocal(forVars[0])
+        if local.name.kind == SymbolDef:
+          let destSym = local.name.symId
+          if isPreservableLocalBase(pool.symBasename(destSym)):
+            renames[c.symId] = freshIterLocalSym(e, destSym)
+    elif c.isTagLit and c.exprKind == TupX:
+      var elem = sub(c)
+      var i = 0
+      while elem.hasMore and i < forVars.len:
+        if elem.kind == Symbol and elem.symId in owned and
+           not renames.hasKey(elem.symId) and
+           forVars[i].substructureKind notin {UnpacktupU, UnpackflatU}:
+          let local = asLocal(forVars[i])
+          if local.name.kind == SymbolDef:
+            let destSym = local.name.symId
+            if isPreservableLocalBase(pool.symBasename(destSym)):
+              renames[elem.symId] = freshIterLocalSym(e, destSym)
+        skip elem
+        inc i
+  elif n.stmtKind notin {ProcS, FuncS, IteratorS, ConverterS, MethodS,
+                         MacroS, TemplateS, TypeS, PragmasS}:
+    var it = sub(n)
+    while it.hasMore:
+      collectYieldAliasRenames(e, it, forVars, owned, renames)
+      skip it
+
+proc applySymRenames(dest: var TokenBuf; c: var Cursor;
+                     renames: Table[SymId, SymId]) =
+  ## Apply symbol renames to an expanded iterator buffer before
+  ## `inlineIteratorBodyFir`, preserving field selectors (`DotX`/`DdotX`/`KvU`)
+  ## and re-publishing any nested routine whose body referenced a renamed local.
+  case c.kind
+  of TagLit:
+    if c.exprKind in {DotX, DdotX}:
+      dest.addParLe(c.cursorTagId, c.info)
+      c.into:
+        applySymRenames(dest, c, renames)
+        while c.hasMore:
+          dest.takeTree c
+        dest.addParRi(c.endInfo)
+    elif c.substructureKind == KvU:
+      dest.addParLe(c.cursorTagId, c.info)
+      c.into:
+        dest.takeTree c
+        while c.hasMore:
+          applySymRenames(dest, c, renames)
+        dest.addParRi(c.endInfo)
+    elif c.stmtKind in {MacroS, TemplateS, TypeS, PragmasS}:
+      dest.takeTree c
+    else:
+      let start = dest.len
+      let isRoutine = c.stmtKind in NestedRoutines
+      let routineSym =
+        if isRoutine and c.childCursor.kind == SymbolDef:
+          c.childCursor.symId
+        else:
+          SymId(0)
+      dest.addParLe(c.cursorTagId, c.info)
+      c.into:
+        while c.hasMore:
+          applySymRenames(dest, c, renames)
+        dest.addParRi(c.endInfo)
+      if routineSym != SymId(0):
+        publish routineSym, dest, start
+  of Symbol:
+    dest.addSymUse(renames.getOrDefault(c.symId, c.symId), c.info)
+    inc c
+  of SymbolDef:
+    dest.addSymDef(renames.getOrDefault(c.symId, c.symId), c.info)
+    inc c
+  else:
+    dest.addSubtree c
+    inc c
+
 proc expandInlineIterator(e: var EContext; dest: var TokenBuf; forStmt: ForStmt;
                           iter, iterDecl: Cursor; exit: var IterExit) =
   ## `iter` is at the callee of the iterator call.
@@ -669,6 +815,16 @@ proc expandInlineIterator(e: var EContext; dest: var TokenBuf; forStmt: ForStmt;
   var inner = createTokenBuf(freshBuf.len)
   var fc = beginRead(freshBuf)
   transformStmt(e, inner, fc) # the iterator's own `for`s
+  let forVars = getForVars(e, forStmt.vars)
+  var iterOwned = initHashSet[SymId]()
+  collectIterLocalDefs(beginRead(inner), iterOwned)
+  var aliasRenames = initTable[SymId, SymId]()
+  collectYieldAliasRenames(e, beginRead(inner), forVars, iterOwned, aliasRenames)
+  if aliasRenames.len > 0:
+    var renamed = createTokenBuf(inner.len)
+    var rc = beginRead(inner)
+    applySymRenames(renamed, rc, aliasRenames)
+    inner = ensureMove renamed
   var ic = beginRead(inner)
   ic.into: # the wrapper's `stmts`: its children go straight into the scope
     while ic.hasMore:
@@ -801,4 +957,6 @@ proc transformStmt(e: var EContext; dest: var TokenBuf; c: var Cursor) =
     takeTree(dest, c)
 
 proc elimForLoops*(e: var EContext; dest: var TokenBuf; c: var Cursor) =
+  e.iterUsedSyms.clear()
+  collectExistingSymDefs(c, e.iterUsedSyms)
   transformStmt(e, dest, c)
